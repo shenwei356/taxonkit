@@ -137,7 +137,7 @@ Rank file:
 			for r, o := range rankOrder {
 				orders = append(orders, stringutil.StringCount{Key: r, Count: o})
 			}
-			sorts.Quicksort(stringutil.ReversedStringCountList{orders})
+			sorts.Quicksort(stringutil.ReversedStringCountList{StringCountList: orders})
 			preOrder := -1
 			for _, order := range orders {
 				// fmt.Printf("%d\t%s\n", order.Count, order.Key)
@@ -186,7 +186,7 @@ Rank file:
 				}
 				orders = append(orders, stringutil.StringCount{Key: rank, Count: rankOrder[rank]})
 			}
-			sorts.Quicksort(stringutil.ReversedStringCountList{orders})
+			sorts.Quicksort(stringutil.ReversedStringCountList{StringCountList: orders})
 			for _, order := range orders {
 				// fmt.Printf("%d\t%s\n", order.Count, order.Key)
 				fmt.Printf("%s\n", order.Key)

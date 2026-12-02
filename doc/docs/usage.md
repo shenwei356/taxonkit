@@ -1168,7 +1168,18 @@ Examples
 Usage
 
 ```text
+$ taxonkit name2taxid -h
+
 Convert taxon names to TaxIds
+
+The first fuzzy search (-f) creates an index in --data-dir for the selected
+--sci-name and --fuzzy-ngram settings. Later searches with the same settings
+load the index and names.dmp in parallel.
+
+If nodes.dmp is newer than the index, fuzzy searches print a warning.
+Use -I/--update-index to rebuild the index. With input from files or stdin,
+the command then runs an exact search by default or a fuzzy search with -f.
+With no input, -I only rebuilds the index.
 
 Attention:
 
@@ -1181,13 +1192,13 @@ Attention:
     Drosophila      2081351 genus
 
 Usage:
-  taxonkit name2taxid [flags] 
+  taxonkit name2taxid [flags]
 
 Flags:
   -f, --fuzzy                 allow fuzzy match
   -m, --fuzzy-metric string   similarity metric, available values: cosine, dice, exact, jaccard, overlap
                               (default "overlap")
-  -N, --fuzzy-ngram int       n-gram size. Taxon names are segmented into substrings of length N
+  -N, --fuzzy-ngram int       n-gram size (2-8). Taxon names are segmented into substrings of length N
                               characters to compute similarity. (default 5)
   -t, --fuzzy-simi float      similarity threshold (default 0.8)
   -n, --fuzzy-top-n int       choose the top n matches in fuzzy search (default 5)
@@ -1195,10 +1206,35 @@ Flags:
   -i, --name-field int        field index of name. data should be tab-separated (default 1)
   -s, --sci-name              only searching scientific names
   -r, --show-rank             show rank
+  -I, --update-index          create or replace the fuzzy name index in --data-dir before processing input
 
 ```
 
-Examples
+Examples of fuzzy match
+
+Run a fuzzy search from outside the taxonomy directory:
+
+    taxonkit name2taxid --data-dir taxdump -f names.txt
+
+The first search creates `taxdump/name2taxid.all.5.idx` and continues with the query.
+Use `--verbose` to log the index path and elapsed time to stderr when building or loading it.
+Each combination of `-s/--sci-name` and `-N/--fuzzy-ngram` has its own index.
+You can change the metric, similarity threshold, and number of matches between queries.
+
+Fuzzy searches load the saved index and the current `names.dmp` in parallel.
+If the indexed names have changed, the command builds an index in memory for that run.
+After updating the taxonomy, use `-I` with the same `-s` and `-N` settings to
+replace the saved index. To rebuild and run a fuzzy search in one command:
+
+    taxonkit name2taxid --data-dir taxdump -I -f names.txt
+
+For an exact lookup after rebuilding, pipe names to the command without `-f`:
+
+    echo "Homo sapiens" | taxonkit name2taxid --data-dir taxdump -I
+
+To rebuild the index on its own, run this from a terminal:
+
+    taxonkit name2taxid --data-dir taxdump --update-index
 
 Example data
 

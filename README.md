@@ -139,13 +139,13 @@ And then:
     
 #### Method 4: Compile from source (latest stable/dev version)
 
-1. [Install go](https://go.dev/doc/install)
+1. [Install Go](https://go.dev/doc/install) 1.26.0 or later.
 
-        wget https://go.dev/dl/go1.24.1.linux-amd64.tar.gz
+        wget https://go.dev/dl/go1.27.4.linux-amd64.tar.gz
 
-        tar -zxf go1.24.1.linux-amd64.tar.gz -C $HOME/
+        tar -zxf go1.27.4.linux-amd64.tar.gz -C $HOME/
 
-        # or 
+        # or
         #   echo "export PATH=$PATH:$HOME/go/bin" >> ~/.bashrc
         #   source ~/.bashrc
         export PATH=$PATH:$HOME/go/bin
@@ -154,7 +154,7 @@ And then:
 
         # ------------- the latest stable version -------------
 
-        go get -v -u github.com/shenwei356/taxonkit/taxonkit
+        go install github.com/shenwei356/taxonkit/taxonkit@latest
 
         # The executable binary file is located in:
         #   ~/go/bin/taxonkit
