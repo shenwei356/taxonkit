@@ -23,7 +23,6 @@ package cmd
 import (
 	"bufio"
 	"fmt"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"strings"
@@ -397,7 +396,7 @@ func readRankOrder(opt Config, rankFile string) (map[string]int, map[string]inte
 }
 
 func writeDefaltRankOrderFile(file string) error {
-	return ioutil.WriteFile(file, []byte(defaultRanksText), 0644)
+	return os.WriteFile(file, []byte(defaultRanksText), 0644)
 }
 
 const defaultRanksFile = "ranks.txt"

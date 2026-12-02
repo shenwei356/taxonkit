@@ -24,9 +24,11 @@ import (
 	"bytes"
 	"encoding/csv"
 	"fmt"
-	"io/ioutil"
+	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -193,30 +195,6 @@ func (c TaxidChangeCode) String() string {
 	return "UNDEFINED TaxidChangeCode"
 }
 
-func linegeChangeType(a, b []uint32, taxid2names map[int16]map[uint32]string, va, vb int16) TaxidChangeCode {
-	if (a == nil) != (b == nil) {
-		return TaxidLineageChangedLen
-	}
-
-	if len(a) != len(b) {
-		return TaxidLineageChangedLen
-	}
-
-	for i, v := range a {
-		if v != b[i] {
-			return TaxidLineageChangedTax
-		}
-	}
-
-	for i, v := range a {
-		if taxid2names[va][v] != taxid2names[vb][b[i]] {
-			return TaxidLineageChangedLin
-		}
-	}
-
-	return TaxidUnchanged
-}
-
 // TaxidChange means a taxid change record
 type TaxidChange struct {
 	Version       int16
@@ -298,25 +276,20 @@ func createChangelog(config Config, path string, dirs []string) {
 		checkError(writer.Error())
 	}()
 
-	// taxid -> change-code -> []changes
-	data := make(map[uint32][]TaxidChange, 1<<10)
+	// TaxId -> changes in archive order
+	data := make(map[uint32]changelogEvents, 1<<10)
 
 	allMerges := make(map[uint32]uint32, 1<<10)
 
-	// version -> taxid -> name
-	taxid2names := make(map[int16]map[uint32]string, len(dirs))
-
-	// version -> taxid -> rank
-	taxid2ranks := make(map[int16]map[uint32]string, len(dirs))
+	var names, ranks labelHistory
 
 	// versions
 	sort.Strings(dirs)
 	versions := dirs
 
 	var ok bool
-	var changes []TaxidChange
-	var prevChange *TaxidChange
-	var changeCode TaxidChangeCode
+	var changes changelogEvents
+	var prevChange *changelogEvent
 	var from, to, prevTo uint32
 	var toRecord bool
 	for version, dir := range dirs {
@@ -328,9 +301,8 @@ func createChangelog(config Config, path string, dirs []string) {
 			log.Infof("  loading data ...")
 		}
 
-		var taxid2lineageTaxids map[uint32][]uint32
-		var taxid2rank map[uint32]string
-		var taxid2name map[uint32]string
+		tree := make(map[uint32]uint32, ranks.size)
+		v := int16(version)
 		var delTaxids []uint32
 		var merges [][2]uint32
 
@@ -342,9 +314,9 @@ func createChangelog(config Config, path string, dirs []string) {
 			if existed, err := pathutil.Exists(_pathGz); err != nil {
 				checkError(fmt.Errorf("checking %s: %s", _pathGz, err))
 			} else if existed {
-				taxid2lineageTaxids, taxid2rank = getTaxid2LineageTaxids(_pathGz)
+				ranks.load(_pathGz, v, tree)
 			} else {
-				taxid2lineageTaxids, taxid2rank = getTaxid2LineageTaxids(_path)
+				ranks.load(_path, v, tree)
 			}
 			wg.Done()
 		}()
@@ -354,9 +326,9 @@ func createChangelog(config Config, path string, dirs []string) {
 			if existed, err := pathutil.Exists(_pathGz); err != nil {
 				checkError(fmt.Errorf("checking %s: %s", _pathGz, err))
 			} else if existed {
-				taxid2name = getTaxonNames(_pathGz)
+				names.load(_pathGz, v, nil)
 			} else {
-				taxid2name = getTaxonNames(_path)
+				names.load(_path, v, nil)
 			}
 			wg.Done()
 		}()
@@ -391,92 +363,40 @@ func createChangelog(config Config, path string, dirs []string) {
 			log.Infof("  checking newly added and lineage-changed taxids")
 		}
 
-		taxid2names[int16(version)] = taxid2name
-		taxid2ranks[int16(version)] = taxid2rank
-
-		for taxid, lineageTaxids := range taxid2lineageTaxids {
-			if changes, ok = data[taxid]; !ok { // first record, newly added
-				data[taxid] = make([]TaxidChange, 0, 1)
-
-				data[taxid] = append(data[taxid], TaxidChange{
-					Version:       int16(version),
-					LineageTaxids: lineageTaxids,
-					TaxidVersion:  int16(version),
-					Change:        TaxidNew,
-					ChangeValue:   nil,
+		branches := make(map[uint32]*changelogBranch)
+		for taxid, parent := range tree {
+			branch := branchFor(parent, tree, branches, &names, v)
+			changes := data[taxid]
+			previousCount := len(changes)
+			record := func(code TaxidChangeCode) {
+				changes = append(changes, changelogEvent{
+					version: v, source: v, branch: branch, change: code,
 				})
-			} else { // appending changes
-				prevChange = &changes[len(changes)-1]
-
-				switch prevChange.Change {
-				case TaxidDelete: // reusing deleted taxids
-					data[taxid] = append(data[taxid], TaxidChange{
-						Version:       int16(version),
-						LineageTaxids: lineageTaxids,
-						TaxidVersion:  int16(version),
-						Change:        TaxidReuseDeleted,
-						ChangeValue:   nil,
-					})
-					// log.Infof("  deleleted taxid was reused: %d", taxid)
-				case TaxidMerge: /// reusing merged taxids
-					// the only case is: merged taxids being independent again,
-					// including 101480,36032,37769,904709,1087732,523106,1076256,1033749,220802
-					data[taxid] = append(data[taxid], TaxidChange{
-						Version:       int16(version),
-						LineageTaxids: lineageTaxids,
-						TaxidVersion:  int16(version),
-						Change:        TaxidReuseMerged,
-						ChangeValue:   nil,
-					})
-					// log.Infof("  merged taxid was reused: %d", taxid)
-				default: // need to check whether lineage changed
-					if prevChange.TaxidVersion < 0 { // no lineage information
-						// the only case is: merged taxids being independent again,
-						// including 101480,36032,37769,904709,1087732,523106,1076256,1033749,220802
-						data[taxid] = append(data[taxid], TaxidChange{
-							Version:       int16(version),
-							LineageTaxids: lineageTaxids,
-							TaxidVersion:  int16(version),
-							Change:        TaxidReuseMerged,
-							ChangeValue:   nil,
-						})
-						// log.Infof("  merged taxid was reused: %d", taxid)
-					} else {
-						// lineage changed
-						changeCode = linegeChangeType(lineageTaxids, prevChange.LineageTaxids, taxid2names, int16(version), prevChange.TaxidVersion)
-						if changeCode > 0 { // changed
-							data[taxid] = append(data[taxid], TaxidChange{
-								Version:       int16(version),
-								LineageTaxids: lineageTaxids,
-								TaxidVersion:  int16(version),
-								Change:        changeCode,
-								ChangeValue:   nil,
-							})
-						}
-
-						// name changed
-						if taxid2names[prevChange.TaxidVersion][taxid] != taxid2names[int16(version)][taxid] {
-							data[taxid] = append(data[taxid], TaxidChange{
-								Version:       int16(version),
-								LineageTaxids: lineageTaxids,
-								TaxidVersion:  int16(version),
-								Change:        TaxidNameChanged,
-								ChangeValue:   nil,
-							})
-						}
-
-						// rank changed
-						if taxid2ranks[prevChange.TaxidVersion][taxid] != taxid2ranks[int16(version)][taxid] {
-							data[taxid] = append(data[taxid], TaxidChange{
-								Version:       int16(version),
-								LineageTaxids: lineageTaxids,
-								TaxidVersion:  int16(version),
-								Change:        TaxidRankChanged,
-								ChangeValue:   nil,
-							})
-						}
+			}
+			if previousCount == 0 {
+				record(TaxidNew)
+			} else {
+				prev := &changes[previousCount-1]
+				switch {
+				case prev.change == TaxidDelete:
+					record(TaxidReuseDeleted)
+				case prev.change == TaxidMerge || prev.source < 0:
+					record(TaxidReuseMerged)
+				default:
+					renamed := names.changed(taxid, prev.source, v)
+					if code := branch.changeType(prev.branch, &names, v, prev.source, renamed); code != TaxidUnchanged {
+						record(code)
+					}
+					if renamed {
+						record(TaxidNameChanged)
+					}
+					if ranks.changed(taxid, prev.source, v) {
+						record(TaxidRankChanged)
 					}
 				}
+			}
+			if len(changes) != previousCount {
+				data[taxid] = changes
 			}
 		}
 
@@ -488,25 +408,25 @@ func createChangelog(config Config, path string, dirs []string) {
 
 		for _, taxid := range delTaxids {
 			if changes, ok = data[taxid]; !ok { // first record
-				data[taxid] = make([]TaxidChange, 0, 1)
+				data[taxid] = make(changelogEvents, 0, 1)
 
-				data[taxid] = append(data[taxid], TaxidChange{
-					Version:       int16(version),
-					LineageTaxids: nil, // no lineage information
-					TaxidVersion:  -1,
-					Change:        TaxidDelete,
-					ChangeValue:   nil,
+				data[taxid] = append(data[taxid], changelogEvent{
+					version: int16(version),
+					branch:  nil, // no lineage information
+					source:  -1,
+					change:  TaxidDelete,
+					values:  nil,
 				})
 			} else {
 				prevChange = &changes[len(changes)-1]
 
-				if prevChange.Change != TaxidDelete {
-					data[taxid] = append(data[taxid], TaxidChange{
-						Version:       int16(version),
-						LineageTaxids: prevChange.LineageTaxids, // using lineage of previous record
-						TaxidVersion:  prevChange.TaxidVersion,
-						Change:        TaxidDelete,
-						ChangeValue:   nil,
+				if prevChange.change != TaxidDelete {
+					data[taxid] = append(data[taxid], changelogEvent{
+						version: int16(version),
+						branch:  prevChange.branch, // using lineage of previous record
+						source:  prevChange.source,
+						change:  TaxidDelete,
+						values:  nil,
 					})
 				}
 			}
@@ -539,52 +459,56 @@ func createChangelog(config Config, path string, dirs []string) {
 
 			// recording merged taxid
 			if changes, ok = data[from]; !ok { // first record
-				data[from] = make([]TaxidChange, 0, 1)
+				data[from] = make(changelogEvents, 0, 1)
 
-				data[from] = append(data[from], TaxidChange{
-					Version:       int16(version),
-					LineageTaxids: nil,
-					TaxidVersion:  -1,
-					Change:        TaxidMerge,
-					ChangeValue:   []uint32{to},
+				data[from] = append(data[from], changelogEvent{
+					version: int16(version),
+					branch:  nil,
+					source:  -1,
+					change:  TaxidMerge,
+					values:  []uint32{to},
 				})
 			} else {
 				prevChange = &changes[len(changes)-1]
 
-				data[from] = append(data[from], TaxidChange{
-					Version:       int16(version),
-					LineageTaxids: prevChange.LineageTaxids, // using lineage of previous record
-					TaxidVersion:  prevChange.TaxidVersion,
-					Change:        TaxidMerge,
-					ChangeValue:   []uint32{to},
+				data[from] = append(data[from], changelogEvent{
+					version: int16(version),
+					branch:  prevChange.branch, // using lineage of previous record
+					source:  prevChange.source,
+					change:  TaxidMerge,
+					values:  []uint32{to},
 				})
 			}
 
 			// add change to "to"
 
 			if changes, ok = data[to]; !ok { // first record
-				data[to] = make([]TaxidChange, 0, 1)
+				data[to] = make(changelogEvents, 0, 1)
 
-				data[to] = append(data[to], TaxidChange{
-					Version:       int16(version),
-					LineageTaxids: nil,
-					TaxidVersion:  -1,
-					Change:        TaxidAbsorb,
-					ChangeValue:   []uint32{from},
+				data[to] = append(data[to], changelogEvent{
+					version: int16(version),
+					branch:  nil,
+					source:  -1,
+					change:  TaxidAbsorb,
+					values:  []uint32{from},
 				})
 			} else {
 				prevChange = &changes[len(changes)-1]
 
-				if prevChange.Change == TaxidAbsorb && prevChange.Version == int16(version) {
+				if prevChange.change == TaxidAbsorb && prevChange.version == int16(version) {
 					// append to previous ABSORB with same version
-					prevChange.ChangeValue = append(prevChange.ChangeValue, from)
+					prevChange.values = append(prevChange.values, from)
 				} else { // append as another change
-					data[to] = append(data[to], TaxidChange{
-						Version:       int16(version),
-						LineageTaxids: taxid2lineageTaxids[to],
-						TaxidVersion:  int16(version),
-						Change:        TaxidAbsorb,
-						ChangeValue:   []uint32{from},
+					var branch *changelogBranch
+					if parent, present := tree[to]; present {
+						branch = branchFor(parent, tree, branches, &names, v)
+					}
+					data[to] = append(data[to], changelogEvent{
+						version: int16(version),
+						branch:  branch,
+						source:  int16(version),
+						change:  TaxidAbsorb,
+						values:  []uint32{from},
 					})
 				}
 			}
@@ -594,101 +518,57 @@ func createChangelog(config Config, path string, dirs []string) {
 	// -------------- output --------------
 
 	header := strings.Split("taxid,version,change,change-value,name,rank,lineage,lineage-taxids", ",")
-	writer.Write(header)
+	checkError(writer.Write(header))
 
-	var c TaxidChange
-	var tmp, items []string
-	var tid uint32
-	var i int
-	var taxid2name map[uint32]string
-
-	// sorting taxids
+	// Sort TaxIds numerically, then order their events by archive and change code.
 	if config.Verbose {
 		log.Infof("sorting %d taxids", len(data))
 	}
-	taxids := make([]int, len(data))
-	i = 0
+	taxids := make([]uint32, 0, len(data))
 	for taxid := range data {
-		taxids[i] = int(taxid)
-		i++
+		taxids = append(taxids, taxid)
 	}
-	sort.Ints(taxids)
+	slices.Sort(taxids)
 
 	if config.Verbose {
 		log.Infof("write to file: %s", config.OutFile)
 	}
+	var items [8]string
+	var lineage, ids, values []byte // scratch for the current CSV row
 	for _, taxid := range taxids {
-		changes = data[uint32(taxid)]
-
-		// sort by version and then change
-		sorts.Quicksort(TaxidChanges(changes))
-
-		for _, c = range changes {
-			items = make([]string, 0, len(header))
-
-			// taxid
-			items = append(items, fmt.Sprintf("%d", taxid))
-
-			// version
-			items = append(items, versions[int(c.Version)])
-
-			// change
-			items = append(items, fmt.Sprintf("%s", c.Change))
-
-			// change value
-			switch c.Change {
-			case TaxidMerge:
-				items = append(items, fmt.Sprintf("%d", c.ChangeValue[0]))
-			case TaxidAbsorb:
-				tmp = make([]string, len(c.ChangeValue))
-				for i, tid = range c.ChangeValue {
-					tmp[i] = fmt.Sprintf("%d", tid)
+		items[0] = strconv.FormatUint(uint64(taxid), 10)
+		changes := data[taxid]
+		if len(changes) > 1 {
+			sorts.Quicksort(changes)
+		}
+		for _, c := range changes {
+			items[1], items[2] = versions[c.version], c.change.String()
+			values = values[:0]
+			for i, id := range c.values {
+				if i > 0 {
+					values = append(values, ';')
 				}
-				items = append(items, strings.Join(tmp, ";"))
-			default:
-				items = append(items, "")
+				values = strconv.AppendUint(values, uint64(id), 10)
 			}
+			items[3] = string(values)
 
-			// name
-
-			if c.TaxidVersion >= 0 {
-				items = append(items, taxid2names[c.TaxidVersion][uint32(taxid)])
-			} else {
-				items = append(items, "")
+			items[4], items[5] = "", ""
+			if c.source >= 0 {
+				items[4], items[5] = names.at(taxid, c.source), ranks.at(taxid, c.source)
 			}
-
-			// rank
-			if c.TaxidVersion >= 0 {
-				items = append(items, taxid2ranks[c.TaxidVersion][uint32(taxid)])
-			} else {
-				items = append(items, "")
-			}
-
-			// lineage
-			if c.TaxidVersion >= 0 {
-				taxid2name = taxid2names[c.TaxidVersion]
-				tmp = make([]string, len(c.LineageTaxids))
-				for i, tid = range c.LineageTaxids {
-					tmp[i] = taxid2name[tid]
+			lineage, ids = lineage[:0], ids[:0]
+			if c.branch != nil {
+				for _, id := range c.branch.ids {
+					lineage = append(lineage, names.at(id, c.source)...)
+					lineage = append(lineage, ';')
+					ids = strconv.AppendUint(ids, uint64(id), 10)
+					ids = append(ids, ';')
 				}
-
-				items = append(items, strings.Join(tmp, ";"))
-			} else {
-				items = append(items, "")
+				lineage = append(lineage, items[4]...)
+				ids = append(ids, items[0]...)
 			}
-
-			// lineage-taxid
-			if c.LineageTaxids != nil {
-				tmp = make([]string, len(c.LineageTaxids))
-				for i, tid = range c.LineageTaxids {
-					tmp[i] = fmt.Sprintf("%d", tid)
-				}
-				items = append(items, strings.Join(tmp, ";"))
-			} else {
-				items = append(items, "")
-			}
-
-			writer.Write(items)
+			items[6], items[7] = string(lineage), string(ids)
+			checkError(writer.Write(items[:]))
 		}
 	}
 }
@@ -696,14 +576,14 @@ func createChangelog(config Config, path string, dirs []string) {
 func checkArchives(config Config, path string) []string {
 	checkFile(path)
 
-	_, err := ioutil.ReadFile(path)
-	// it's a file
-	if err == nil {
+	info, err := os.Stat(path)
+	checkError(err)
+	if !info.IsDir() {
 		checkError(fmt.Errorf("archive path should be a directory: %s", path))
 	}
 
 	// it's a directory
-	files, err := ioutil.ReadDir(path)
+	files, err := os.ReadDir(path)
 	if err != nil {
 		log.Warning(err)
 	}

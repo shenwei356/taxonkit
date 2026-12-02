@@ -1713,6 +1713,11 @@ Flags:
 
 [Details](https://github.com/shenwei356/taxid-changelog)
 
+Memory use depends on the size of the current taxonomy and the changes accumulated
+across archives. Consecutive archives share unchanged names and ranks, and TaxIds
+with the same parent share their ancestor path within an archive. The command keeps
+recorded events in memory until it writes the sorted CSV.
+
 1. Example 1  (*E.coli* with taxid `562`)
 
         $ pigz -cd taxid-changelog.csv.gz \

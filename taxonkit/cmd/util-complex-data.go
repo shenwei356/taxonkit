@@ -100,50 +100,6 @@ func getTaxonName2Taxids(file string, limit2SciName bool) map[string][]uint32 {
 	return name2taxids
 }
 
-// ----------------------------------  taxid-changelog ---------------------------
-
-// taxid -> lineageTaxids
-func getTaxid2LineageTaxids(fileNodes string) (
-	map[uint32][]uint32, // taxid2lineageTaxids
-	map[uint32]string, // taxid2rank
-) {
-	var tree map[uint32]uint32
-	var ranks map[uint32]string
-
-	tree, ranks = getNodes(fileNodes, true)
-
-	taxid2lineageTaxids := make(map[uint32][]uint32, mapInitialSize)
-
-	var ok bool
-	var i, j int
-	var child, parent uint32
-	for taxid := range tree {
-		lineageTaxids := make([]uint32, 0, 8)
-		child = taxid
-		for true {
-			parent, ok = tree[child]
-			if !ok {
-				break
-			}
-
-			lineageTaxids = append(lineageTaxids, child)
-
-			if parent == 1 {
-				break
-			}
-			child = parent
-		}
-
-		// reverse lineageTaxids in place
-		for i = len(lineageTaxids)/2 - 1; i >= 0; i-- {
-			j = len(lineageTaxids) - 1 - i
-			lineageTaxids[i], lineageTaxids[j] = lineageTaxids[j], lineageTaxids[i]
-		}
-		taxid2lineageTaxids[taxid] = lineageTaxids
-	}
-	return taxid2lineageTaxids, ranks
-}
-
 // ----------------------------------  reformat ---------------------------
 
 func generateName2Parent2Taxid(
